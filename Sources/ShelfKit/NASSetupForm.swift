@@ -5,6 +5,9 @@ import os
 /// Adding an SMB share, the same form in both apps. The share is only added once it answers —
 /// connected, and its folder listed — so a typo never becomes a source that can't scan. The
 /// password goes to the app (and from there the Keychain), never into a library file.
+///
+/// Share and Folder can be typed, or chosen by browsing the server with the login above them
+/// (`NASBrowseSession`).
 public struct NASSetupForm: View {
     /// What the app calls a likely folder ("comics", "audiobooks").
     let folderPlaceholder: String
@@ -27,6 +30,9 @@ public struct NASSetupForm: View {
     @State private var testOK = false
     @State private var adding = false
     @State private var addError: String?
+    /// The browser's screens on top of the form; empty while the form itself shows.
+    @State private var browsePath: [NASBrowseStep] = []
+    @State private var browseSession: NASBrowseSession?
 
     public init(folderPlaceholder: String, footer: String, add: @escaping @MainActor (NASServer, String) async throws -> Void) {
         self.folderPlaceholder = folderPlaceholder
@@ -36,13 +42,17 @@ public struct NASSetupForm: View {
 
     private var portNumber: Int? { NASServer.port(from: port) }
 
+    private var canBrowse: Bool {
+        !host.trimmingCharacters(in: .whitespaces).isEmpty && portNumber != nil
+    }
+
     private var canSave: Bool {
         !host.trimmingCharacters(in: .whitespaces).isEmpty && !share.trimmingCharacters(in: .whitespaces).isEmpty
             && portNumber != nil
     }
 
     public var body: some View {
-        NavigationStack {
+        NavigationStack(path: $browsePath) {
             Form {
                 Section {
                     LabeledContent("Name") { TextField("My NAS", text: $name).multilineTextAlignment(.trailing) }
@@ -66,6 +76,17 @@ public struct NASSetupForm: View {
                             .foregroundStyle(.red)
                     }
                 }
+                Section("Login") {
+                    LabeledContent("Username") {
+                        TextField("username", text: $username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("Password") {
+                        SecureField("", text: $password).multilineTextAlignment(.trailing)
+                    }
+                }
                 Section {
                     LabeledContent("Share") {
                         TextField("media", text: $share)
@@ -79,21 +100,13 @@ public struct NASSetupForm: View {
                             .autocorrectionDisabled()
                             .multilineTextAlignment(.trailing)
                     }
+                    Button("Choose Share and Folder…", systemImage: "folder") { browse() }
+                        .disabled(!canBrowse || adding)
+                        .accessibilityIdentifier("nas.browse")
                 } header: {
                     Text("Library")
                 } footer: {
                     Text(footer)
-                }
-                Section("Login") {
-                    LabeledContent("Username") {
-                        TextField("username", text: $username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .multilineTextAlignment(.trailing)
-                    }
-                    LabeledContent("Password") {
-                        SecureField("", text: $password).multilineTextAlignment(.trailing)
-                    }
                 }
                 Section {
                     Button {
@@ -122,6 +135,22 @@ public struct NASSetupForm: View {
             }
             // A result is about what was tested; once any field changes it no longer says anything.
             .onChange(of: [host, port, share, path, username, password]) { testResult = nil }
+            .navigationDestination(for: NASBrowseStep.self) { step in
+                if let browseSession {
+                    switch step {
+                    case .shares:
+                        NASSharesView(session: browseSession)
+                    case .folder(let share, let path):
+                        NASFoldersView(session: browseSession, share: share, path: path) { share, path in
+                            choose(share: share, path: path)
+                        }
+                    }
+                }
+            }
+            // Back at the form, by choosing or by backing out: the browsing connection goes.
+            .onChange(of: browsePath.isEmpty) { _, atForm in
+                if atForm { endBrowsing() }
+            }
             .navigationTitle("Add NAS Share")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -140,6 +169,8 @@ public struct NASSetupForm: View {
             }
         }
         .interactiveDismissDisabled(adding)
+        // On the stack, not the form: the form itself disappears whenever a browser screen is pushed.
+        .onDisappear { endBrowsing() }
     }
 
     private func makeServer() -> NASServer {
@@ -154,6 +185,27 @@ public struct NASSetupForm: View {
             username: username.trimmingCharacters(in: .whitespaces),
             addedAt: .now
         )
+    }
+
+    /// Opens the browser on the server as typed so far — host, port and login.
+    private func browse() {
+        endBrowsing()
+        let server = makeServer()
+        Logger.nas.info("[nas] browsing \(server.host, privacy: .public):\(server.port) user=\(server.username.isEmpty ? "guest" : "named", privacy: .public)")
+        browseSession = NASBrowseSession(server: server, password: password)
+        browsePath = [.shares]
+    }
+
+    private func choose(share: String, path: String) {
+        Logger.nas.info("[nas] chose \(share, privacy: .public)/\(path, privacy: .public) on \(host, privacy: .public)")
+        self.share = share
+        self.path = path
+        browsePath = []
+    }
+
+    private func endBrowsing() {
+        browseSession?.close()
+        browseSession = nil
     }
 
     /// Connects and lists the folder: how many items it holds, or what went wrong.

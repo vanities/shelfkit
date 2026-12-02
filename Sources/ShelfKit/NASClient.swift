@@ -23,6 +23,10 @@ public struct NASEntry: Hashable, Sendable {
 public enum NASError: LocalizedError {
     case invalidServer
     case unreachable(server: String, underlying: String)
+    /// The server answered and turned the login down, or (with a share) access to the share.
+    case refused(server: String, share: String?, underlying: String)
+    /// The server answered and has no share by that name.
+    case noSuchShare(server: String, share: String, underlying: String)
 
     public var errorDescription: String? {
         switch self {
@@ -30,7 +34,97 @@ public enum NASError: LocalizedError {
             "The server address isn't valid."
         case .unreachable(let server, let underlying):
             "Couldn't reach \(server). Make sure this device is on the same network (or VPN) as your NAS. (\(underlying))"
+        case .refused(let server, let share?, let underlying):
+            "\(server) refused the login or access to the share \"\(share)\". Check the username, password and share name. (\(underlying))"
+        case .refused(let server, nil, let underlying):
+            "\(server) refused the login. Check the username and password. (\(underlying))"
+        case .noSuchShare(let server, let share, let underlying):
+            "\(server) has no share named \"\(share)\". Check the share name. (\(underlying))"
         }
+    }
+
+    /// For log lines: which of these a failure was taken for.
+    var kind: String {
+        switch self {
+        case .invalidServer: "invalid server"
+        case .unreachable: "unreachable"
+        case .refused: "refused"
+        case .noSuchShare: "no such share"
+        }
+    }
+
+    /// What a failed connection to `server` means, from the POSIX code AMSMB2 throws — libsmb2
+    /// turns the server's NT status into one (`nterror_to_errno`). Only answers that can come
+    /// from the server itself count as a refusal; anything else stays "couldn't reach".
+    static func connecting(to server: String, share: String?, failure: any Error) -> NASError {
+        let underlying = failure.localizedDescription
+        guard let code = (failure as? POSIXError)?.code else {
+            return failure as? NASError ?? .unreachable(server: server, underlying: underlying)
+        }
+        switch code {
+        // ACCESS_DENIED, NETWORK_ACCESS_DENIED, ACCOUNT_DISABLED, PASSWORD_EXPIRED, …: a guest
+        // session that may not sign, a share the user may not open.
+        case .EACCES:
+            return .refused(server: server, share: share, underlying: underlying)
+        // libsmb2's LOGON_FAILURE. A socket refused by the host says so in its message ("Connection
+        // refused"), and that one is a reachability problem.
+        case .ECONNREFUSED where !underlying.localizedCaseInsensitiveContains("connection refused"):
+            return .refused(server: server, share: share, underlying: underlying)
+        // BAD_NETWORK_NAME: nothing by that name to connect to. Listing shares asks for IPC$, which
+        // every server has, so there it can't mean a typo.
+        case .ENOENT:
+            if let share { return .noSuchShare(server: server, share: share, underlying: underlying) }
+            return .refused(server: server, share: nil, underlying: underlying)
+        default:
+            return .unreachable(server: server, underlying: underlying)
+        }
+    }
+}
+
+/// A share a server offers, as its share list names it.
+public struct NASShare: Hashable, Sendable {
+    public var name: String
+    /// The server's remark for it; often empty.
+    public var comment: String
+
+    public init(name: String, comment: String) {
+        self.name = name
+        self.comment = comment
+    }
+
+    /// The shares worth offering, in Finder order: administrative and hidden ones (`IPC$`, `C$`,
+    /// `print$`) are left out, and a name the server lists twice shows once.
+    static func browsable(_ listed: [(name: String, comment: String)]) -> [NASShare] {
+        var seen = Set<String>()
+        return listed
+            .filter { !$0.name.isEmpty && !$0.name.hasSuffix("$") && seen.insert($0.name.lowercased()).inserted }
+            .map { NASShare(name: $0.name, comment: $0.comment.trimmingCharacters(in: .whitespaces)) }
+            .sorted { $0.name.naturallyPrecedes($1.name) }
+    }
+}
+
+extension NASEntry {
+    /// Where `name`, listed in `folder`, is relative to the library root.
+    static func path(of name: String, in folder: String) -> String {
+        folder.isEmpty ? name : folder + "/" + name
+    }
+
+    /// Folders no library lives in: the volume's and the NAS's own bookkeeping.
+    static let systemFolderNames: Set<String> = [
+        "system volume information", "recycler", "lost+found", // Windows, Linux volumes
+        "#recycle", "#snapshot", "@eadir", "@tmp", "@sharebin", // Synology
+        "@recycle", "@recently-snapshot", // QNAP
+    ]
+
+    /// The folders of a listing worth offering when choosing one, in Finder order: hidden
+    /// (".TPDLNA", "$RECYCLE.BIN") and system folders are left out.
+    static func browsableFolders(_ entries: [NASEntry]) -> [NASEntry] {
+        entries
+            .filter { entry in
+                entry.isDirectory && !entry.name.hasPrefix(".") && !entry.name.hasPrefix("$")
+                    && !systemFolderNames.contains(entry.name.lowercased())
+            }
+            .sorted { $0.name.naturallyPrecedes($1.name) }
     }
 }
 
@@ -44,6 +138,11 @@ public final class NASClient: @unchecked Sendable {
     private let connected = OSAllocatedUnfairLock(initialState: false)
 
     public init(server: NASServer, password: String) throws {
+        self.server = server
+        self.manager = try Self.makeManager(for: server, password: password)
+    }
+
+    private static func makeManager(for server: NASServer, password: String) throws -> SMB2Manager {
         var components = URLComponents()
         components.scheme = "smb"
         components.host = server.host
@@ -53,8 +152,7 @@ public final class NASClient: @unchecked Sendable {
             throw NASError.invalidServer
         }
         manager.timeout = 15
-        self.server = server
-        self.manager = manager
+        return manager
     }
 
     public var isConnected: Bool { connected.withLock { $0 } }
@@ -67,8 +165,9 @@ public final class NASClient: @unchecked Sendable {
             Logger.nas.info("[nas] connected \(self.server.name, privacy: .public) share=\(self.server.share, privacy: .public) in \(sw.ms, format: .fixed(precision: 0))ms")
         } catch {
             connected.withLock { $0 = false }
-            Logger.nas.error("[nas] connect failed host=\(self.server.host, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            throw NASError.unreachable(server: server.name, underlying: error.localizedDescription)
+            let failure = NASError.connecting(to: server.name, share: server.share, failure: error)
+            Logger.nas.error("[nas] connect failed host=\(self.server.host, privacy: .public) share=\(self.server.share, privacy: .public) code=\((error as NSError).code): \(error.localizedDescription, privacy: .public) → \(failure.kind, privacy: .public)")
+            throw failure
         }
     }
 
@@ -100,11 +199,37 @@ public final class NASClient: @unchecked Sendable {
             let isDirectory = (entry[.fileResourceTypeKey] as? URLFileResourceType) == .directory
             let size = (entry[.fileSizeKey] as? NSNumber)?.int64Value ?? (entry[.fileSizeKey] as? Int64) ?? 0
             let modified = entry[.contentModificationDateKey] as? Date
-            let path = relativePath.isEmpty ? name : relativePath + "/" + name
+            let path = NASEntry.path(of: name, in: relativePath)
             return NASEntry(name: name, relativePath: path, isDirectory: isDirectory, size: size, modifiedAt: modified)
         }
         Logger.nas.debug("[nas] list \(relativePath.isEmpty ? "/" : relativePath, privacy: .public) → \(entries.count) entries in \(sw.ms, format: .fixed(precision: 0))ms")
         return entries
+    }
+
+    /// The folders in `relativePath`, for choosing one: no files, no hidden or system folders,
+    /// in Finder order.
+    public func folders(in relativePath: String) async throws -> [NASEntry] {
+        NASEntry.browsableFolders(try await list(relativePath))
+    }
+
+    // MARK: - Shares
+
+    /// The shares `server`'s host offers, administrative and hidden ones left out. `server.share`
+    /// isn't used and may be empty: AMSMB2 asks over the host's IPC$ share, on a connection of
+    /// its own that it closes when done — so this never disturbs a `NASClient`'s connection.
+    public static func shares(on server: NASServer, password: String) async throws -> [NASShare] {
+        let manager = try makeManager(for: server, password: password)
+        let sw = Stopwatch()
+        do {
+            let listed = try await manager.listShares(enumerateHidden: false)
+            let shares = NASShare.browsable(listed)
+            Logger.nas.info("[nas] shares on \(server.host, privacy: .public): \(shares.count) of \(listed.count) listed in \(sw.ms, format: .fixed(precision: 0))ms")
+            return shares
+        } catch {
+            let failure = NASError.connecting(to: server.name, share: nil, failure: error)
+            Logger.nas.error("[nas] listing shares failed host=\(server.host, privacy: .public) code=\((error as NSError).code): \(error.localizedDescription, privacy: .public) → \(failure.kind, privacy: .public)")
+            throw failure
+        }
     }
 
     // MARK: - Reading

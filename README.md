@@ -14,8 +14,8 @@ apps draw identically, so the two look alike by construction.
 | `Keychain` | Generic-password store for NAS logins, under a service the app pins |
 | `BookmarkStore` | Security-scoped bookmarks for folders the user picked |
 | `NASServer` | An SMB share — persisted in each app's library file |
-| `NASClient`, `NASEntry`, `NASError` | SMB over AMSMB2: listing, bounded ranged reads (never aborted mid-stream — that crashed), resumable downloads, uploads |
-| `NASSetupForm` | Adding a share: checks the port, tests the connection, and adds it only once it answers |
+| `NASClient`, `NASEntry`, `NASShare`, `NASError` | SMB over AMSMB2: a server's shares, listing, bounded ranged reads (never aborted mid-stream — that crashed), resumable downloads, uploads; a refused login or a missing share is told apart from a server that can't be reached |
+| `NASSetupForm` | Adding a share: checks the port, lets the share and folder be chosen by browsing the server instead of typed, tests the connection, and adds it only once it answers |
 | `JSONStore`, `SalvageableLibrary` | The library file and other JSON: an unreadable file is moved aside, never lost, and merged back once a build can read it |
 | `String` helpers | Natural sort, matching and identity keys, display-name cleanup |
 | `AppLock` | Face ID to open the app, drawn in its own window so it covers presented screens too |
